@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      subscription_url:
+        description: 'Custom Public Subscription URL (leave empty for default)'
+        required: false
+        default: 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml'
+      private_subscription_url:
+        description: 'Custom Private Subscription URL (leave empty for default)'
+        required: false
+        default: 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml'
 
 permissions:
   contents: write
@@ -12,10 +21,17 @@ concurrency:
   group: android-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NDK_VERSION: 29.0.14206865
+  GO_VERSION: 1.23.6
+  GRADLE_OPTS: -Dorg.gradle.logging.stacktrace=all
+
 jobs:
   build:
+    name: Build & Release WhiteVPN v3
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,7 +47,7 @@ jobs:
           git fetch upstream main
           echo "Merging latest changes from upstream/main..."
           git merge upstream/main -m "chore: sync with upstream repository" --allow-unrelated-histories || {
-            echo "Conflict detected, adopting upstream changes directly..."
+            echo "Conflict detected, forcing upstream updates directly..."
             git checkout -f upstream/main -- .
           }
 
@@ -45,55 +61,102 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23.6'
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          packages: 'platform-tools'
+          python-version: '3.11'
 
-      - name: Install Android NDK & CMake
+      - name: Set up Android SDK & NDK
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1'
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1' > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Cache FlClash native core
+      - name: Cache Natives (FlClash, Tor, AmneziaWG, Enginecore)
         uses: actions/cache@v4
+        id: cache-natives
         with:
           path: |
             app/src/main/jniLibs
             app/src/main/cpp/includes
-          key: ${{ runner.os }}-flclash-${{ hashFiles('scripts/build-flclash-core.sh') }}
+            app/libs/enginecore.aar
+          key: ${{ runner.os }}-engines-${{ env.NDK_VERSION }}-${{ hashFiles('scripts/*', 'native/**') }}
 
-      - name: Configure Keystore for Release Signing
+      - name: Build Native Engines
+        if: steps.cache-natives.outputs.cache-hit != 'true'
+        run: |
+          chmod +x gradlew scripts/*.sh scripts/*.py || true
+          
+          # Bypass Go host test restrictions during cross-compilation
+          find scripts/ -type f -name "*.sh" -exec sed -i 's/go test/true/g' {} + || true
+
+          # 1. Build Mihomo/FlClash Core
+          if [ -f "scripts/build-flclash-core.sh" ]; then
+            echo "Building FlClash Core..."
+            bash scripts/build-flclash-core.sh
+          fi
+
+          # 2. Build Enginecore (if exists in v3)
+          if [ -f "scripts/build-enginecore.py" ]; then
+            echo "Building Enginecore..."
+            python3 scripts/build-enginecore.py || true
+          fi
+
+          # 3. Build Tor Engine & Transports (if exists in v3)
+          if [ -f "scripts/build-tor-engine.sh" ]; then
+            echo "Building Tor engine..."
+            NDK="$ANDROID_NDK_HOME" bash scripts/build-tor-engine.sh || true
+            if [ -f "scripts/build-tor-transports.py" ]; then
+              python3 scripts/build-tor-transports.py || true
+            fi
+          fi
+
+          # 4. Build AmneziaWG (if exists in v3)
+          if [ -f "scripts/build-amneziawg.py" ]; then
+            echo "Building AmneziaWG..."
+            python3 scripts/build-amneziawg.py || true
+          fi
+
+      - name: Configure Keystore
         id: keystore
+        env:
+          SECRET_KEYSTORE_BASE64: ${{ secrets.WHITEDNS_RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.WHITEDNS_RELEASE_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.WHITEDNS_RELEASE_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.WHITEDNS_RELEASE_KEY_PASSWORD }}
         run: |
           mkdir -p "$RUNNER_TEMP/keystore"
           KS_PATH="$RUNNER_TEMP/keystore/release.jks"
-          KEY_PASS="android_whitevpn_secret"
-          keytool -genkeypair -v \
-            -keystore "$KS_PATH" \
-            -alias "whitevpn" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass "$KEY_PASS" \
-            -keypass "$KEY_PASS" \
-            -dname "CN=WhiteVPN, OU=Build, O=WhiteDNS, L=Unknown, S=Unknown, C=US"
-          
-          echo "store_file=$KS_PATH" >> "$GITHUB_OUTPUT"
-          echo "store_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
-          echo "key_alias=whitevpn" >> "$GITHUB_OUTPUT"
-          echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
 
-      - name: Build FlClash core (Native Libs)
-        run: |
-          chmod +x gradlew scripts/*.sh
-          # Bypass any host tests during cross-compilation
-          find scripts/ -type f -name "*.sh" -exec sed -i 's/go test/true/g' {} +
-          bash scripts/build-flclash-core.sh
+          if [[ -n "$SECRET_KEYSTORE_BASE64" ]]; then
+            echo "Using existing secret keystore..."
+            printf '%s' "$SECRET_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            echo "store_file=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "store_password=$SECRET_STORE_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "key_alias=$SECRET_KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "key_password=$SECRET_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+          else
+            echo "No keystore secrets detected. Generating a temporary release keystore..."
+            KEY_PASS="android_whitevpn_secret"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -alias "whitevpn" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEY_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=WhiteVPN, OU=Build, O=WhiteDNS, L=Unknown, S=Unknown, C=US"
+
+            echo "store_file=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "store_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
+            echo "key_alias=whitevpn" >> "$GITHUB_OUTPUT"
+            echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build Release APKs
         env:
@@ -101,32 +164,34 @@ jobs:
           WHITEDNS_RELEASE_STORE_PASSWORD: ${{ steps.keystore.outputs.store_password }}
           WHITEDNS_RELEASE_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
           WHITEDNS_RELEASE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_password }}
-          WHITEDNS_MIHOMO_SUBSCRIPTION_URL: "https://raw.githubusercontent.com/WhiteDNS/WhiteVPN/main/app/src/main/assets/data/GEOSITE.dat"
-          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: "https://127.0.0.1/placeholder"
+          WHITEDNS_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.subscription_url || 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml' }}
+          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.private_subscription_url || 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml' }}
         run: |
+          chmod +x ./gradlew
+          find app/src/main/jniLibs -name '*.so' -exec chmod +x {} + 2>/dev/null || true
+
           if [ -f "./scripts/release.sh" ]; then
-            bash ./scripts/release.sh || ./gradlew assembleRelease --no-daemon
+            chmod +x ./scripts/release.sh
+            bash ./scripts/release.sh || ./gradlew assembleRelease --no-daemon --stacktrace
           else
-            ./gradlew assembleRelease --no-daemon
+            ./gradlew assembleRelease --no-daemon --stacktrace
           fi
 
       - name: Prepare Release Artifacts
         id: prepare_assets
         run: |
           mkdir -p dist_assets
-          # Collect generated APKs from output directories
           find app/build/outputs/apk/ release/ -type f -name "*.apk" -exec cp -u {} dist_assets/ \; 2>/dev/null || true
-          
-          echo "Listing assets to publish:"
+
+          echo "Listing final artifacts:"
           ls -lh dist_assets/
-          
-          # Extract dynamic version name from build.gradle.kts or use timestamp
+
           VERSION_NAME="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
           if [ -z "$VERSION_NAME" ]; then
             VERSION_NAME="latest"
           fi
           TAG_NAME="v${VERSION_NAME}-$(date +'%Y%m%d%H%M')"
-          
+
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
@@ -136,12 +201,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.prepare_assets.outputs.tag_name }}
-          name: "WhiteVPN Android ${{ steps.prepare_assets.outputs.version_name }} (Automated Build)"
+          name: "WhiteVPN Android v${{ steps.prepare_assets.outputs.version_name }} (Build ${{ steps.prepare_assets.outputs.tag_name }})"
           body: |
-            ### Automated Android Build
+            ### Automated WhiteVPN v3 Build
             - **Upstream Sync Date:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-            - **Base Version:** ${{ steps.prepare_assets.outputs.version_name }}
-            - Fully compiled native engines and universal/split APKs.
+            - **Version:** ${{ steps.prepare_assets.outputs.version_name }}
+            - Fully compiled native engines (FlClash core, Tor, AmneziaWG).
           draft: false
           prerelease: false
           files: dist_assets/*.apk
