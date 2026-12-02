@@ -69,10 +69,23 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Set up Android SDK & NDK
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android NDK, CMake & Build Tools
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1' > /dev/null
+          # Locate sdkmanager binary robustly
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager | head -n 1)"
+          fi
+          
+          # Accept licenses and install required packages
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" 'platforms;android-36' 'build-tools;35.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1' > /dev/null
+          
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
