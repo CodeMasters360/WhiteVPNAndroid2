@@ -1,0 +1,58 @@
+
+name: Inspect WhiteVPN APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    name: Download and inspect APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download WhiteVPN APK
+        run: |
+          curl -fL \
+            "https://github.com/WhiteDNS/WhiteVPN/releases/download/v1.8.4/WhiteVPN-V1.8.4-arm64-v8a.apk" \
+            -o WhiteVPN.apk
+
+      - name: Extract APK
+        run: |
+          mkdir extracted
+          unzip -q WhiteVPN.apk -d extracted
+
+      - name: Search DEX files for subscription URLs
+        run: |
+          mkdir dex
+          unzip -j -q WhiteVPN.apk 'classes*.dex' -d dex
+
+          for file in dex/*.dex; do
+            echo "Scanning: $file"
+
+            strings "$file" |
+              grep -Eo 'https?://[^[:space:]"<>]+' || true
+          done
+
+      - name: Search APK resources
+        run: |
+          strings WhiteVPN.apk |
+            grep -Ei 'mihomo|subscription|whitedns|https?://' || true
+
+      - name: Check public Mihomo configuration
+        run: |
+          curl -fL \
+            "https://raw.githubusercontent.com/iampedii/whitedns-sub/main/mihomo.yaml" \
+            -o mihomo.yaml
+
+          echo "Public Mihomo YAML downloaded successfully."
+
+      - name: Upload extracted files
+        uses: actions/upload-artifact@v7
+        with:
+          name: whitevpn-inspection
+          path: |
+            mihomo.yaml
+          retention-days: 1
