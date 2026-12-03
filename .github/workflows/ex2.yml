@@ -1,0 +1,63 @@
+name: Extract Mihomo Link from APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "URL فایل APK برای دانلود"
+        required: true
+        default: "https://github.com/WhiteDNS/WhiteVPN/releases/download/v1.8.4/WhiteVPN-V1.8.4-arm64-v8a.apk"
+      public_yaml_url:
+        description: "لینک فایل YAML پابلیک"
+        required: true
+        default: "https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml"
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download APK file
+        run: |
+          echo "در حال دانلود APK از: ${{ inputs.apk_url }}"
+          curl -L -o app.apk "${{ inputs.apk_url }}"
+
+      - name: Extract DEX and search for hidden URLs
+        run: |
+          echo "=== آنزیپ کردن و استخراج بایت‌کدها ==="
+          mkdir -p dex_dir
+          unzip -q app.apk 'classes*.dex' -d dex_dir/
+
+          echo "=== استخراج متن‌ها و لینک‌ها از DEX ==="
+          find dex_dir/ -type f -name 'classes*.dex' -exec strings {} + > all_strings.txt
+
+          echo "=== فیلتر کردن لینک‌های HTTPS موجود در برنامه ==="
+          # استخراج تمام لینک‌های HTTPS
+          grep -o 'https://[^[:space:]"]*' all_strings.txt | sort -u > extracted_urls.txt
+
+          echo "=== لینک‌های مشکوک یا مرتبط با سابسکرایبشن/امکانات خاص ==="
+          # فیلتر کردن لینک‌هایی که احتمالاً مربوط به سابسکرایبشن یا کانفیگ هستند
+          grep -E "(sub|yaml|json|api|mihomo|config|v2ray|Subscription)" extracted_urls.txt || true
+
+          echo "--- لیست تمام لینک‌های استخراج شده (جهت بررسی کامل) ---"
+          cat extracted_urls.txt
+
+      - name: Download and check Public Mihomo YAML
+        run: |
+          echo "در حال دانلود فایل YAML پابلیک..."
+          curl -L -o public_mihomo.yaml "${{ inputs.public_yaml_url }}"
+          
+          echo "=== محتوای فایل پابلیک YAML ==="
+          cat public_mihomo.yaml
+
+      - name: Upload Extracted Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: whitevpn-extracted-data
+          path: |
+            extracted_urls.txt
+            public_mihomo.yaml
+            all_strings.txt
+          retention-days: 7
