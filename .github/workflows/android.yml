@@ -1,8 +1,6 @@
 name: Android
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       subscription_url:
@@ -13,128 +11,359 @@ on:
         description: 'Custom Private Subscription URL (leave empty for default)'
         required: false
         default: 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml'
+      publish_release:
+        description: 'Publish GitHub Release after build and verification.'
+        type: boolean
+        default: true
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release (also auto-enabled when versionName contains -).'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
+  UPSTREAM_REPO: https://github.com/WhiteDNS/WhiteVPN.git
+  DEFAULT_SUBSCRIPTION_URL: https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml
   NDK_VERSION: 29.0.14206865
-  GO_VERSION: 1.23.6
+  GO_VERSION: 1.26.8
   GRADLE_OPTS: -Dorg.gradle.logging.stacktrace=all
 
 jobs:
-  build:
-    name: Build & Release WhiteVPN v3
+  preflight:
+    name: Preflight checks and upstream metadata
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
+    timeout-minutes: 10
+    outputs:
+      upstream_sha: ${{ steps.meta.outputs.upstream_sha }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
 
       - name: Sync latest changes from upstream repository
+        id: sync
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/WhiteDNS/WhiteVPN.git || true
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
           git fetch upstream main
-          echo "Merging latest changes from upstream/main..."
-          git merge upstream/main -m "chore: sync with upstream repository" --allow-unrelated-histories || {
+          upstream_sha="$(git rev-parse upstream/main)"
+          echo "Syncing with upstream/main at ${upstream_sha}..."
+          git merge "$upstream_sha" -m "chore: sync with upstream repository" --allow-unrelated-histories || {
             echo "Conflict detected, forcing upstream updates directly..."
-            git checkout -f upstream/main -- .
+            git merge --abort || true
+            git checkout -f "$upstream_sha" -- .
+            git submodule update --init --recursive || true
+          }
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release metadata, subscription URL, and tag
+        id: meta
+        env:
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.private_subscription_url || secrets.WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL || env.DEFAULT_SUBSCRIPTION_URL }}
+          WHITEDNS_RELEASE_KEYSTORE_BASE64: ${{ secrets.WHITEDNS_RELEASE_KEYSTORE_BASE64 }}
+          WHITEDNS_RELEASE_STORE_PASSWORD: ${{ secrets.WHITEDNS_RELEASE_STORE_PASSWORD }}
+          WHITEDNS_RELEASE_KEY_ALIAS: ${{ secrets.WHITEDNS_RELEASE_KEY_ALIAS }}
+          WHITEDNS_RELEASE_KEY_PASSWORD: ${{ secrets.WHITEDNS_RELEASE_KEY_PASSWORD }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          [[ "$WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL" == https://* ]] || {
+            echo "WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL must use HTTPS" >&2
+            exit 1
+          }
+
+          if [[ -n "$WHITEDNS_RELEASE_KEYSTORE_BASE64" ]]; then
+            : "${WHITEDNS_RELEASE_STORE_PASSWORD:?Missing WHITEDNS_RELEASE_STORE_PASSWORD for provided keystore}"
+            : "${WHITEDNS_RELEASE_KEY_ALIAS:?Missing WHITEDNS_RELEASE_KEY_ALIAS for provided keystore}"
+            : "${WHITEDNS_RELEASE_KEY_PASSWORD:?Missing WHITEDNS_RELEASE_KEY_PASSWORD for provided keystore}"
+          else
+            echo "No keystore secret detected. A temporary release keystore will be generated during build."
+          fi
+
+          version_name="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          [[ -n "$version_name" ]] || {
+            echo "Unable to read versionName from app/build.gradle.kts" >&2
+            exit 1
+          }
+
+          release_tag="v${version_name}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${release_tag}" >/dev/null 2>&1; then
+            release_tag="v${version_name}-$(date -u +'%Y%m%d%H%M')"
+            echo "Tag v${version_name} already exists on origin. Using ${release_tag} instead."
+          fi
+
+          is_prerelease="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$version_name" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          {
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "version_name=${version_name}"
+            echo "release_tag=${release_tag}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+  core:
+    name: FlClash core
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Sync pinned upstream commit
+        env:
+          UPSTREAM_SHA: ${{ needs.preflight.outputs.upstream_sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch upstream main
+          git merge "$UPSTREAM_SHA" -m "chore: sync with upstream repository" --allow-unrelated-histories || {
+            echo "Conflict detected, forcing upstream updates directly..."
+            git merge --abort || true
+            git checkout -f "$UPSTREAM_SHA" -- .
+            git submodule update --init --recursive || true
+          }
+
+      - name: Restore core
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            app/src/main/jniLibs/*/libclash.so
+            app/src/main/jniLibs/.mihomo-version
+            app/src/main/cpp/includes
+          # Key the cached core to the pinned sources, compatibility patches, Go, and NDK.
+          key: flclash-${{ env.NDK_VERSION }}-${{ env.GO_VERSION }}-${{ hashFiles('scripts/build-flclash-core.sh', 'scripts/prepare-mihomo-amneziawg.sh', 'native/patches/mihomo-generator-compatibility.patch', 'native/patches/mihomo-amneziawg-v3.patch', 'native/patches/flclash-filternet-bridge.patch', 'native/filternet/**') }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Build core
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -f "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;$NDK_VERSION" > /dev/null
+          chmod +x scripts/*.sh scripts/*.py 2>/dev/null || true
+          ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VERSION" bash scripts/build-flclash-core.sh
+
+      - name: Upload core artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-core
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            app/src/main/jniLibs/*/libclash.so
+            app/src/main/jniLibs/.mihomo-version
+            app/src/main/cpp/includes
+
+  engines:
+    name: Engines (${{ matrix.group }})
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - group: enginecore
+            outputs: app/libs/enginecore.aar
+            inputs: scripts/build-enginecore.py
+          - group: tor
+            outputs: |
+              app/src/main/jniLibs/*/libtor.so
+              app/src/main/jniLibs/*/libobfs4proxy.so
+              app/src/main/jniLibs/*/libsnowflake.so
+              app/src/main/jniLibs/*/libconjure.so
+            inputs: scripts/build-tor-engine.sh
+          - group: amneziawg
+            outputs: app/src/main/jniLibs/*/libamneziawg.so
+            inputs: scripts/build-amneziawg.py
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Sync pinned upstream commit
+        env:
+          UPSTREAM_SHA: ${{ needs.preflight.outputs.upstream_sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch upstream main
+          git merge "$UPSTREAM_SHA" -m "chore: sync with upstream repository" --allow-unrelated-histories || {
+            echo "Conflict detected, forcing upstream updates directly..."
+            git merge --abort || true
+            git checkout -f "$UPSTREAM_SHA" -- .
+            git submodule update --init --recursive || true
+          }
+
+      - name: Restore ${{ matrix.group }}
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ matrix.outputs }}
+          key: engine-${{ matrix.group }}-${{ env.NDK_VERSION }}-${{ env.GO_VERSION }}-${{ hashFiles(matrix.inputs, 'scripts/build-tor-transports.py', 'scripts/fetch-tor-input.py', 'native/**') }}
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Build ${{ matrix.group }}
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -f "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;$NDK_VERSION" > /dev/null
+          chmod +x scripts/*.sh scripts/*.py 2>/dev/null || true
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          case "${{ matrix.group }}" in
+            enginecore) python3 scripts/build-enginecore.py ;;
+            tor)
+              NDK="$ANDROID_NDK_HOME" bash scripts/build-tor-engine.sh
+              python3 scripts/build-tor-transports.py
+              ;;
+            amneziawg) python3 scripts/build-amneziawg.py ;;
+          esac
+
+      - name: Upload ${{ matrix.group }} artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.group }}
+          if-no-files-found: error
+          retention-days: 1
+          path: ${{ matrix.outputs }}
+
+  build:
+    name: Test and signed release
+    needs: [preflight, core, engines]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Sync pinned upstream commit
+        env:
+          UPSTREAM_SHA: ${{ needs.preflight.outputs.upstream_sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch upstream main
+          git merge "$UPSTREAM_SHA" -m "chore: sync with upstream repository" --allow-unrelated-histories || {
+            echo "Conflict detected, forcing upstream updates directly..."
+            git merge --abort || true
+            git checkout -f "$UPSTREAM_SHA" -- .
+            git submodule update --init --recursive || true
           }
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
           cache: gradle
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
 
-      - name: Install Android NDK, CMake & Build Tools
+      - name: Install Android toolchain
         run: |
-          # Locate sdkmanager binary robustly
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -f "$SDKMANAGER" ]; then
+          if [[ ! -f "$SDKMANAGER" ]]; then
             SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager | head -n 1)"
           fi
-          
-          # Accept licenses and install required packages
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" 'platforms;android-36' 'build-tools;35.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1' > /dev/null
-          
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Cache Natives (FlClash, Tor, AmneziaWG, Enginecore)
-        uses: actions/cache@v4
-        id: cache-natives
+      # Each artifact preserves paths relative to the common parent of its uploaded files.
+      - name: Download core artifact
+        uses: actions/download-artifact@v5
         with:
-          path: |
-            app/src/main/jniLibs
-            app/src/main/cpp/includes
-            app/libs/enginecore.aar
-          key: ${{ runner.os }}-engines-${{ env.NDK_VERSION }}-${{ hashFiles('scripts/*', 'native/**') }}
+          name: native-core
+          path: app/src/main
+      - name: Download enginecore artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: native-enginecore
+          path: app/libs
+      - name: Download tor artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: native-tor
+          path: app/src/main/jniLibs
+      - name: Download amneziawg artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: native-amneziawg
+          path: app/src/main/jniLibs
 
-      - name: Build Native Engines
-        if: steps.cache-natives.outputs.cache-hit != 'true'
+      # Engines load by reflection, so fail here if any native artifact is missing.
+      - name: Verify natives
         run: |
-          chmod +x gradlew scripts/*.sh scripts/*.py || true
-          
-          # Bypass Go host test restrictions during cross-compilation
-          find scripts/ -type f -name "*.sh" -exec sed -i 's/go test/true/g' {} + || true
+          find app/src/main/jniLibs -name '*.so' -exec chmod +x {} +
+          python3 scripts/verify-engine-artifacts.py --require mihomo core tor amneziawg
 
-          # 1. Build Mihomo/FlClash Core
-          if [ -f "scripts/build-flclash-core.sh" ]; then
-            echo "Building FlClash Core..."
-            bash scripts/build-flclash-core.sh
+      - name: Configure Firebase
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [[ -n "$GOOGLE_SERVICES_JSON_BASE64" ]]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
           fi
 
-          # 2. Build Enginecore (if exists in v3)
-          if [ -f "scripts/build-enginecore.py" ]; then
-            echo "Building Enginecore..."
-            python3 scripts/build-enginecore.py || true
-          fi
-
-          # 3. Build Tor Engine & Transports (if exists in v3)
-          if [ -f "scripts/build-tor-engine.sh" ]; then
-            echo "Building Tor engine..."
-            NDK="$ANDROID_NDK_HOME" bash scripts/build-tor-engine.sh || true
-            if [ -f "scripts/build-tor-transports.py" ]; then
-              python3 scripts/build-tor-transports.py || true
-            fi
-          fi
-
-          # 4. Build AmneziaWG (if exists in v3)
-          if [ -f "scripts/build-amneziawg.py" ]; then
-            echo "Building AmneziaWG..."
-            python3 scripts/build-amneziawg.py || true
-          fi
-
-      - name: Configure Keystore
+      - name: Configure release signing
         id: keystore
         env:
           SECRET_KEYSTORE_BASE64: ${{ secrets.WHITEDNS_RELEASE_KEYSTORE_BASE64 }}
@@ -143,15 +372,17 @@ jobs:
           SECRET_KEY_PASSWORD: ${{ secrets.WHITEDNS_RELEASE_KEY_PASSWORD }}
         run: |
           mkdir -p "$RUNNER_TEMP/keystore"
-          KS_PATH="$RUNNER_TEMP/keystore/release.jks"
+          KS_PATH="$RUNNER_TEMP/keystore/whitedns-release.jks"
 
           if [[ -n "$SECRET_KEYSTORE_BASE64" ]]; then
-            echo "Using existing secret keystore..."
+            echo "Using secret release keystore..."
             printf '%s' "$SECRET_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
-            echo "store_file=$KS_PATH" >> "$GITHUB_OUTPUT"
-            echo "store_password=$SECRET_STORE_PASSWORD" >> "$GITHUB_OUTPUT"
-            echo "key_alias=$SECRET_KEY_ALIAS" >> "$GITHUB_OUTPUT"
-            echo "key_password=$SECRET_KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+            {
+              echo "store_file=${KS_PATH}"
+              echo "store_password=${SECRET_STORE_PASSWORD}"
+              echo "key_alias=${SECRET_KEY_ALIAS}"
+              echo "key_password=${SECRET_KEY_PASSWORD}"
+            } >> "$GITHUB_OUTPUT"
           else
             echo "No keystore secrets detected. Generating a temporary release keystore..."
             KEY_PASS="android_whitevpn_secret"
@@ -164,62 +395,115 @@ jobs:
               -storepass "$KEY_PASS" \
               -keypass "$KEY_PASS" \
               -dname "CN=WhiteVPN, OU=Build, O=WhiteDNS, L=Unknown, S=Unknown, C=US"
-
-            echo "store_file=$KS_PATH" >> "$GITHUB_OUTPUT"
-            echo "store_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
-            echo "key_alias=whitevpn" >> "$GITHUB_OUTPUT"
-            echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
+            {
+              echo "store_file=${KS_PATH}"
+              echo "store_password=${KEY_PASS}"
+              echo "key_alias=whitevpn"
+              echo "key_password=${KEY_PASS}"
+            } >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Release APKs
+      - name: Test and build signed release
         env:
           WHITEDNS_RELEASE_STORE_FILE: ${{ steps.keystore.outputs.store_file }}
           WHITEDNS_RELEASE_STORE_PASSWORD: ${{ steps.keystore.outputs.store_password }}
           WHITEDNS_RELEASE_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
           WHITEDNS_RELEASE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_password }}
-          WHITEDNS_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.subscription_url || 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml' }}
-          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.private_subscription_url || 'https://raw.githubusercontent.com/iampedii/whitedns-sub/refs/heads/main/mihomo.yaml' }}
+          WHITEDNS_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.subscription_url || vars.WHITEDNS_MIHOMO_SUBSCRIPTION_URL || env.DEFAULT_SUBSCRIPTION_URL }}
+          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.private_subscription_url || secrets.WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL || env.DEFAULT_SUBSCRIPTION_URL }}
         run: |
-          chmod +x ./gradlew
-          find app/src/main/jniLibs -name '*.so' -exec chmod +x {} + 2>/dev/null || true
+          chmod +x ./gradlew ./scripts/release.sh
+          ./gradlew compileDebugAndroidTestKotlin
+          ./scripts/release.sh
 
-          if [ -f "./scripts/release.sh" ]; then
-            chmod +x ./scripts/release.sh
-            bash ./scripts/release.sh || ./gradlew assembleRelease --no-daemon --stacktrace
-          else
-            ./gradlew assembleRelease --no-daemon --stacktrace
-          fi
-
-      - name: Prepare Release Artifacts
-        id: prepare_assets
-        run: |
-          mkdir -p dist_assets
-          find app/build/outputs/apk/ release/ -type f -name "*.apk" -exec cp -u {} dist_assets/ \; 2>/dev/null || true
-
-          echo "Listing final artifacts:"
-          ls -lh dist_assets/
-
-          VERSION_NAME="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
-          if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="latest"
-          fi
-          TAG_NAME="v${VERSION_NAME}-$(date +'%Y%m%d%H%M')"
-
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Publish to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Verify release APKs
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL: ${{ inputs.private_subscription_url || secrets.WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL || env.DEFAULT_SUBSCRIPTION_URL }}
+        run: |
+          aapt="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt | sort -V | tail -n 1)"
+          [[ -x "$aapt" ]] || { echo "aapt was not found under $ANDROID_HOME/build-tools" >&2; exit 1; }
+          version_code="$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
+          abis=(universal armeabi-v7a arm64-v8a x86 x86_64)
+          for offset in "${!abis[@]}"; do
+            abi="${abis[$offset]}"
+            apk="$(find release -maxdepth 1 -name "*-$abi.apk" -print -quit)"
+            [[ -n "$apk" ]] || { echo "$abi release APK was not found" >&2; exit 1; }
+            expected=$((version_code + offset))
+            badging="$("$aapt" dump badging "$apk")"
+            manifest="$("$aapt" dump xmltree "$apk" AndroidManifest.xml)"
+            if grep -Eq 'android:testOnly.*=\(type 0x12\)0x0*1|android:testOnly.*=\(type 0x12\)0xffffffff' <<< "$manifest"; then
+              echo "$abi release APK is marked testOnly" >&2
+              exit 1
+            fi
+            "$(dirname "$aapt")/zipalign" -c -P 16 4 "$apk"
+            grep -Fq "versionCode='$expected'" <<< "$badging"
+            if [[ "$abi" != universal ]]; then
+              grep -Eq "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
+            fi
+          done
+          apk="$(find release -maxdepth 1 -name '*-universal.apk' -print -quit)"
+          python3 scripts/verify-engine-artifacts.py --apk "$apk" --require mihomo core tor amneziawg
+          dex_dir="$RUNNER_TEMP/whitevpn-release-dex"
+          mkdir -p "$dex_dir"
+          unzip -q "$apk" 'classes*.dex' -d "$dex_dir"
+          if ! find "$dex_dir" -type f -name 'classes*.dex' -exec strings {} + | grep -Fq -- "$WHITEDNS_PRIVATE_MIHOMO_SUBSCRIPTION_URL"; then
+            echo "Private subscription URL was not injected into release bytecode" >&2
+            exit 1
+          fi
+
+      - name: Upload signed release
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: ${{ steps.prepare_assets.outputs.tag_name }}
-          name: "WhiteVPN Android v${{ steps.prepare_assets.outputs.version_name }} (Build ${{ steps.prepare_assets.outputs.tag_name }})"
-          body: |
-            ### Automated WhiteVPN v3 Build
-            - **Upstream Sync Date:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-            - **Version:** ${{ steps.prepare_assets.outputs.version_name }}
-            - Fully compiled native engines (FlClash core, Tor, AmneziaWG).
-          draft: false
-          prerelease: false
-          files: dist_assets/*.apk
+          name: whitevpn-release-${{ github.run_id }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub release
+    needs: [preflight, build]
+    if: inputs.publish_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download signed release
+        uses: actions/download-artifact@v5
+        with:
+          name: whitevpn-release-${{ github.run_id }}
+          path: release
+
+      - name: Verify release artifact checksums
+        working-directory: release
+        run: sha256sum --check SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          VERSION_NAME: ${{ needs.preflight.outputs.version_name }}
+          UPSTREAM_SHA: ${{ needs.preflight.outputs.upstream_sha }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+        run: |
+          notes="$(cat <<EOF
+          ### Automated WhiteVPN Build
+          - **Upstream Commit:** \`${UPSTREAM_SHA}\`
+          - **Version:** ${VERSION_NAME}
+          - **Build Date:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          - Built and verified native engines (FlClash core, Enginecore, Tor, AmneziaWG).
+          EOF
+          )"
+          flags=(
+            --target "$GITHUB_SHA"
+            --title "WhiteVPN v${VERSION_NAME} (${RELEASE_TAG})"
+            --notes "$notes"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            flags+=(--prerelease)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "$RELEASE_TAG" release/* "${flags[@]}"
